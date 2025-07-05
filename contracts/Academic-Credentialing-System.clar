@@ -6,6 +6,12 @@
 (define-constant err-invalid-input (err u104))
 (define-constant err-institution-not-approved (err u105))
 (define-constant err-credential-revoked (err u106))
+(define-constant err-verification-not-found (err u107))
+(define-constant err-verification-already-responded (err u108))
+(define-constant err-verification-expired (err u109))
+
+(define-data-var last-verification-id uint u0)
+
 
 (define-non-fungible-token academic-credential uint)
 
@@ -260,4 +266,117 @@
     })
     err-not-found
   )
+)
+
+(define-map verification-requests
+  { verification-id: uint }
+  {
+    requester: principal,
+    credential-holder: principal,
+    requested-at: uint,
+    expires-at: uint,
+    purpose: (string-ascii 100),
+    status: (string-ascii 20),
+    approved: bool,
+    response-message: (optional (string-ascii 200))
+  }
+)
+
+(define-map verification-results
+  { verification-id: uint }
+  {
+    summary: (string-ascii 500),
+    credential-count: uint,
+    valid-credentials: uint,
+    verification-hash: (buff 32)
+  }
+)
+
+(define-read-only (get-verification-request (verification-id uint))
+  (map-get? verification-requests { verification-id: verification-id })
+)
+
+(define-read-only (get-verification-result (verification-id uint))
+  (map-get? verification-results { verification-id: verification-id })
+)
+
+(define-public (request-verification 
+  (credential-holder principal) 
+  (purpose (string-ascii 100))
+  (expires-in-blocks uint)
+)
+  (let
+    ((verification-id (+ (var-get last-verification-id) u1)))
+    (asserts! (> (len purpose) u0) err-invalid-input)
+    (asserts! (> expires-in-blocks u0) err-invalid-input)
+    
+    (map-set verification-requests
+      { verification-id: verification-id }
+      {
+        requester: tx-sender,
+        credential-holder: credential-holder,
+        requested-at: stacks-block-height,
+        expires-at: (+ stacks-block-height expires-in-blocks),
+        purpose: purpose,
+        status: "pending",
+        approved: false,
+        response-message: none
+      }
+    )
+    
+    (var-set last-verification-id verification-id)
+    (ok verification-id)
+  )
+)
+
+(define-public (respond-to-verification 
+  (verification-id uint) 
+  (approved bool)
+  (response-message (optional (string-ascii 200)))
+)
+  (match (get-verification-request verification-id)
+    request-data
+    (begin
+      (asserts! (is-eq tx-sender (get credential-holder request-data)) err-unauthorized)
+      (asserts! (is-eq (get status request-data) "pending") err-verification-already-responded)
+      (asserts! (< stacks-block-height (get expires-at request-data)) err-verification-expired)
+      
+      (if approved
+        (let
+          ((credential-count (get-recipient-credential-count tx-sender))
+           (verification-summary (generate-verification-summary tx-sender))
+           (verification-hash (sha256 (concat (unwrap-panic (to-consensus-buff? verification-summary)) 
+                                            (unwrap-panic (to-consensus-buff? stacks-block-height))))))
+          (map-set verification-results
+            { verification-id: verification-id }
+            {
+              summary: verification-summary,
+              credential-count: credential-count,
+              valid-credentials: (count-valid-credentials tx-sender),
+              verification-hash: verification-hash
+            }
+          )
+        )
+        true
+      )
+      
+      (ok (map-set verification-requests
+        { verification-id: verification-id }
+        (merge request-data {
+          status: (if approved "approved" "denied"),
+          approved: approved,
+          response-message: response-message
+        })
+      ))
+    )
+    err-verification-not-found
+  )
+)
+
+(define-private (generate-verification-summary (holder principal))
+  "Academic credentials verified on blockchain"
+)
+
+(define-private (count-valid-credentials (holder principal))
+  (get-recipient-credential-count holder)
 )
