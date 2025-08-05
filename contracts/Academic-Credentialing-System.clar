@@ -380,3 +380,112 @@
 (define-private (count-valid-credentials (holder principal))
   (get-recipient-credential-count holder)
 )
+
+(define-map batch-operations
+  { batch-id: uint }
+  {
+    institution: principal,
+    total-credentials: uint,
+    successful-credentials: uint,
+    created-at: uint,
+    batch-type: (string-ascii 50)
+  }
+)
+
+(define-map batch-credential-mapping
+  { batch-id: uint, index: uint }
+  { credential-id: uint, recipient: principal, success: bool }
+)
+
+(define-data-var last-batch-id uint u0)
+
+(define-read-only (get-batch-operation (batch-id uint))
+  (map-get? batch-operations { batch-id: batch-id })
+)
+
+(define-read-only (get-batch-credential-at-index (batch-id uint) (index uint))
+  (map-get? batch-credential-mapping { batch-id: batch-id, index: index })
+)
+
+(define-public (batch-issue-credentials
+  (recipients (list 20 principal))
+  (credential-type (string-ascii 50))
+  (program-name (string-ascii 100))
+  (expiry-date (optional uint))
+  (grade (optional (string-ascii 10)))
+  (metadata-uri (optional (string-ascii 200)))
+)
+  (let
+    (
+      (batch-id (+ (var-get last-batch-id) u1))
+      (total-count (len recipients))
+    )
+    (asserts! (is-institution-approved tx-sender) err-institution-not-approved)
+    (asserts! (> total-count u0) err-invalid-input)
+    (asserts! (> (len credential-type) u0) err-invalid-input)
+    (asserts! (> (len program-name) u0) err-invalid-input)
+    
+    (let
+      ((result (fold process-batch-credential recipients 
+                 { batch-id: batch-id, index: u0, successful: u0 })))
+      
+      (map-set batch-operations
+        { batch-id: batch-id }
+        {
+          institution: tx-sender,
+          total-credentials: total-count,
+          successful-credentials: (get successful result),
+          created-at: stacks-block-height,
+          batch-type: credential-type
+        }
+      )
+      
+      (var-set last-batch-id batch-id)
+      (ok {
+        batch-id: batch-id,
+        total: total-count,
+        successful: (get successful result)
+      })
+    )
+  )
+)
+
+(define-private (process-batch-credential 
+  (recipient principal)
+  (state { batch-id: uint, index: uint, successful: uint })
+)
+  (let
+    (
+      (credential-id (+ (var-get last-credential-id) u1))
+      (recipient-count (get-recipient-credential-count recipient))
+      (institution-count (get-institution-credential-count tx-sender))
+    )
+    (match (nft-mint? academic-credential credential-id recipient)
+      success
+      (begin
+        (var-set last-credential-id credential-id)
+        (map-set batch-credential-mapping
+          { batch-id: (get batch-id state), index: (get index state) }
+          { credential-id: credential-id, recipient: recipient, success: true }
+        )
+        { 
+          batch-id: (get batch-id state),
+          index: (+ (get index state) u1),
+          successful: (+ (get successful state) u1)
+        }
+      )
+      error
+      (begin
+        (map-set batch-credential-mapping
+          { batch-id: (get batch-id state), index: (get index state) }
+          { credential-id: u0, recipient: recipient, success: false }
+        )
+        {
+          batch-id: (get batch-id state),
+          index: (+ (get index state) u1),
+          successful: (get successful state)
+        }
+      )
+    )
+  )
+)
